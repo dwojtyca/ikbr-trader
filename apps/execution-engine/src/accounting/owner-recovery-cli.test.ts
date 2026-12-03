@@ -19,6 +19,24 @@ const hash = 'a'.repeat(64), token = 'test-private-authorization-token-32-charac
 const immediate = () => new Promise<void>(resolve => setImmediate(resolve));
 function deferred<T>() { let resolve!: (value: T) => void; const promise = new Promise<T>(yes => { resolve = yes; }); return { promise, resolve }; }
 
+const knownLoaderWarning = /^\(node:[0-9]+\) \[DEP0205\] DeprecationWarning: `module\.register\(\)` is deprecated\. Use `module\.registerHooks\(\)` instead\.\n(?:\(Use `node --trace-deprecation \.\.\.` to show where the warning was created\)\n)?$(?![\s\S])/;
+function assertEntrypointStderr(stderr: string) {
+  if (stderr !== '') assert.match(stderr, knownLoaderWarning);
+}
+
+test('entrypoint stderr permits only the exact known loader warning and optional hint', () => {
+  const warning = '(node:5539) [DEP0205] DeprecationWarning: `module.register()` is deprecated. Use `module.registerHooks()` instead.\n';
+  const hint = '(Use `node --trace-deprecation ...` to show where the warning was created)\n';
+  for (const stderr of ['', warning, warning + hint, warning.replace('5539', '1')]) assertEntrypointStderr(stderr);
+  for (const stderr of [
+    hint, 'unexpected diagnostic\n', warning + 'unexpected diagnostic\n', 'unexpected diagnostic\n' + warning,
+    warning + '\n', warning + hint + '\n', warning + warning, warning + hint + hint,
+    warning.replace('DEP0205', 'DEP9999'), warning.replace('5539', 'not-a-pid'), warning.replace('instead.', 'instead. extra'),
+    warning.replace('instead.', `instead. ${token}`), warning + token, token + '\n' + warning,
+    warning + hint.replace('created', `created ${token}`),
+  ]) assert.throws(() => assertEntrypointStderr(stderr), { code: 'ERR_ASSERTION' });
+});
+
 function fixture(t: { after: (fn: () => void | Promise<void>) => void }) {
   const dir = mkdtempSync(join(realpathSync(tmpdir()), 'owner-recovery-cli-')); chmodSync(dir, 0o700);
   t.after(() => { rmSync(dir, { recursive: true, force: true }); });
@@ -293,6 +311,7 @@ test('runtime endpoint pinning uses canonical transport address and rejects unre
 test('normal peer EOF after confirmed response permits one-shot and observation success', async t => {
   for (const mode of ['prepare', 'observe']) {
     const f = fixture(t);
+    const inputListeners = ['data', 'end', 'close', 'error'].map(event => ({ event, listeners: f.input.listeners(event) }));
     f.output.on('data', data => {
       const result = JSON.parse(String(data)) as OwnerRecoveryResponse;
       if (result.ok && ['prepared', 'committed'].includes(result.action)) f.input.end();
@@ -300,7 +319,13 @@ test('normal peer EOF after confirmed response permits one-shot and observation 
     const done = f.start();
     if (mode === 'prepare') await f.send(f.prepare);
     else { await f.send(f.begin); await f.send(f.reset()); await f.send(f.finalize()); }
-    assert.equal(await done, 0); assert.equal(f.input.isPaused(), true);
+    assert.equal(await done, 0);
+    assert.ok(f.input.readableEnded || f.input.destroyed || f.input.isPaused());
+    for (const { event, listeners } of inputListeners) assert.deepEqual(f.input.listeners(event), listeners, event);
+    assert.deepEqual(f.responses.map(response => response.ok ? response.action : 'error'),
+      mode === 'prepare' ? ['prepared'] : ['observer-ready', 'handshake-closed', 'committed']);
+    assert.deepEqual(f.calls, mode === 'prepare' ? ['open', 'prepare', 'close']
+      : ['open', 'begin', 'dispatch', 'handshake', 'closed', 'finalize', 'release', 'close']);
   }
 });
 
@@ -338,12 +363,25 @@ test('actual offline entrypoint rejects unauthenticated stdin and exits with its
   let stdout = '', stderr = '';
   child.stdout.on('data', value => { stdout += String(value); }); child.stderr.on('data', value => { stderr += String(value); });
   const timeout = setTimeout(() => child.kill('SIGKILL'), 5000);
-  child.stdin.write(JSON.stringify({ ...f.prepare, token: 'wrong'.repeat(8) }) + '\n');
-  const code = await new Promise<number | null>((resolve, reject) => { child.once('exit', resolve); child.once('error', reject); });
-  clearTimeout(timeout);
-  assert.equal(code, 1, stderr); assert.equal(JSON.parse(stdout).error.code, 'ACCOUNTING_OWNER_RECOVERY_AUTH_REQUIRED');
-  assert.equal(JSON.parse(stdout).error.cause, undefined);
-  assert.equal(stdout.includes(token), false); assert.equal(stderr, '');
+  const suppliedToken = 'wrong'.repeat(8);
+  child.stdin.write(JSON.stringify({ ...f.prepare, token: suppliedToken }) + '\n');
+  let code: number | null;
+  try { code = await new Promise<number | null>((resolve, reject) => { child.once('close', resolve); child.once('error', reject); }); }
+  finally { clearTimeout(timeout); }
+  assert.equal(code, 1, stderr);
+  assert.equal(child.stdin.writableEnded, false);
+  const lines = stdout.split('\n');
+  assert.equal(lines.pop(), ''); assert.equal(lines.length, 1);
+  const response = parseOwnerRecoveryResponse(JSON.parse(lines[0]));
+  assert.equal(response.ok, false);
+  if (!response.ok) {
+    assert.equal(response.error.code, 'ACCOUNTING_OWNER_RECOVERY_AUTH_REQUIRED');
+    assert.equal(response.error.cause, undefined);
+  }
+  for (const secret of [token, suppliedToken, f.profile.accountId]) {
+    assert.equal(stdout.includes(secret), false); assert.equal(stderr.includes(secret), false);
+  }
+  assertEntrypointStderr(stderr);
 });
 
 function fixtureV2(t: { after: (fn: () => void | Promise<void>) => void }) {

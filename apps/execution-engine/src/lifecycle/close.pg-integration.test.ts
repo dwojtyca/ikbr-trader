@@ -201,6 +201,7 @@ async function createFixture(currency: "USD" | "PLN", accounting?: AccountingJoi
     wrongPreparedId: false,
     invalidateBeforeClaim: false,
     newerFlatBeforeClaim: false,
+    refreshBarrierWaits: 0,
   };
   const context = (): CloseContext => ({
     accountId,
@@ -210,7 +211,31 @@ async function createFixture(currency: "USD" | "PLN", accounting?: AccountingJoi
     nowMs: Date.now(),
     bound,
   });
-  const refresh = async () => {
+  const refresh = async (options?: { barrierOffsetMs: number }) => {
+    const deadline = performance.now() + 200;
+    const barrierSample = options
+      ? await pool.query<{ barrier_at: Date; now: Date }>(
+        `UPDATE lifecycle_close_operations SET barrier_at=clock_timestamp()+($2::integer * interval '1 millisecond')
+         WHERE original_proposal_id=$1 RETURNING barrier_at,clock_timestamp() AS now`, [id, options.barrierOffsetMs])
+      : await pool.query<{ barrier_at: Date | null; now: Date }>(
+        `SELECT (SELECT barrier_at FROM lifecycle_close_operations WHERE original_proposal_id=$1) AS barrier_at,
+         clock_timestamp() AS now`, [id]);
+    assert.equal(barrierSample.rowCount, 1, "fixture refresh barrier sample missing");
+    const barrier = barrierSample.rows[0].barrier_at;
+    if (barrier) {
+      let dbNow = barrierSample.rows[0].now.getTime();
+      const barrierMs = barrier.getTime();
+      for (;;) {
+        const diagnostics = `barrier=${barrier.toISOString()} dbNow=${new Date(dbNow).toISOString()}`;
+        assert.ok(performance.now() <= deadline, `fixture barrier wait exceeded 200ms: ${diagnostics}`);
+        assert.ok(Math.abs(dbNow - Date.now()) <= 100, `fixture DB/host clock skew exceeds 100ms: ${diagnostics}`);
+        assert.ok(barrierMs - dbNow <= 100, `fixture barrier is more than 100ms ahead of DB clock: ${diagnostics}`);
+        if (dbNow > barrierMs) break;
+        state.refreshBarrierWaits++;
+        await new Promise(resolve => setTimeout(resolve, Math.max(1, barrierMs - dbNow + 1)));
+        dbNow = (await pool.query<{ now: Date }>("SELECT clock_timestamp() AS now")).rows[0].now.getTime();
+      }
+    }
     const observedAt = (await pool.query<{ now: Date }>(
       "SELECT clock_timestamp() AS now",
     )).rows[0].now;
@@ -235,6 +260,13 @@ async function createFixture(currency: "USD" | "PLN", accounting?: AccountingJoi
         sessionId,
         runTimeoutMs: 1000,
       });
+      if (barrier) {
+        const startedAt = (await db.query<{ started_at: Date }>(
+          "SELECT started_at FROM reconciliation_runs WHERE id=$1", [runId],
+        )).rows[0].started_at;
+        assert.ok(startedAt.getTime() > barrier.getTime(),
+          `fixture run must start after terminal barrier: started_at=${startedAt.toISOString()} barrier=${barrier.toISOString()}`);
+      }
       const capture = (
         await db.query<{
           now: Date;
@@ -634,6 +666,36 @@ for (const currency of ["USD", "PLN"] as const) describe(
   { skip: !connection },
   () => {
     const fixture = () => createFixture(currency);
+    it("refresh waits for DB milliseconds after a persisted future terminal barrier before publishing", async () => {
+      const f = await fixture();
+      try {
+        const op = await f.service.request(f.id, randomUUID(), 100, "test");
+        assert.equal(op.state, "SUBMITTED", JSON.stringify(op));
+        const waits = f.state.refreshBarrierWaits;
+        await f.refresh({ barrierOffsetMs: 50 });
+        assert.ok(f.state.refreshBarrierWaits > waits, "future barrier must exercise the wait branch");
+        const row = (await f.pool.query<{ barrier_at: Date; started_at: Date }>(
+          `SELECT c.barrier_at,r.started_at FROM lifecycle_close_operations c
+           CROSS JOIN LATERAL (SELECT started_at FROM reconciliation_runs ORDER BY id DESC LIMIT 1) r
+           WHERE c.original_proposal_id=$1`, [f.id],
+        )).rows[0];
+        assert.ok(row.started_at.getTime() > row.barrier_at.getTime(), JSON.stringify(row));
+      } finally { await f.close(); }
+    });
+    it("refresh rejects a distant future barrier before changing snapshot generation or run inventory", async () => {
+      const f = await fixture();
+      try {
+        const op = await f.service.request(f.id, randomUUID(), 100, "test");
+        assert.equal(op.state, "SUBMITTED", JSON.stringify(op));
+        const inventory = async () => (await f.pool.query(
+          `SELECT (SELECT row_to_json(s) FROM broker_snapshot_syncs s WHERE account_id=$1) AS snapshot,
+           ARRAY(SELECT id FROM reconciliation_runs ORDER BY id) AS runs`, [accountId],
+        )).rows;
+        const before = await inventory();
+        await assert.rejects(f.refresh({ barrierOffsetMs: 1000 }), /fixture barrier is more than 100ms ahead of DB clock/);
+        assert.deepEqual(await inventory(), before);
+      } finally { await f.close(); }
+    });
     if (currency === "PLN") for (const failure of ["closed", "stale", "band"]) it(`WSE preflight ${failure} preserves protective orders`, async () => {
       const f = await fixture();
       try {
