@@ -6,11 +6,31 @@ import {join,relative} from 'node:path';
 import {execFile} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {promisify} from 'node:util';
+import type {DiagnosticReport} from '@ikbr/shared/diagnostics';
 import {OperatorClient,operatorOrigin,OperatorRequestError} from './operator-client.js';
-import {runOperatorCli,writeDiagnosticExport} from './operator-cli.js';
+import {appendLiveSupervision,runOperatorCli,writeDiagnosticExport} from './operator-cli.js';
 const now='2026-10-04T10:00:00.000Z';
 const query={mode:'status' as const,from:now,to:now,limit:200};
-const report={schemaVersion:1,mode:'status',generatedAt:now,interval:{from:now,to:now},coverage:[],events:[],sections:[],counters:[],truncated:false,omissions:[]};
+const report:DiagnosticReport={schemaVersion:1,mode:'status',generatedAt:now,interval:{from:now,to:now},coverage:[],events:[],sections:[],counters:[],truncated:false,omissions:[]};
+test('live recovery status shows bounded counts and batches without implying entry resume',()=>{
+ const output=appendLiveSupervision(structuredClone(report),{observer:{healthy:true},alertRecoveryHoldReason:'recovery_worker_probe_unverified',
+  alertRecoveryHoldCause:{name:'TimeoutError',code:504,message:`Broker timeout DU1234567 token=secret ${'x'.repeat(500)}`},
+  alerts:{recovery:{pending:0,unknown:2,exhausted:3,acknowledged:4,covered:5,conflicts:1,batches:[{batchId:'batch-1',status:'UNKNOWN',memberCount:2,
+   attempts:3,holdReason:'Provider DU1234567 token=secret',nextAttemptAt:now}]}}});
+ const fields=output.sections.find(section=>section.id==='live-alert-recovery')!.fields;
+ assert.equal(fields.find(field=>field.key==='covered')?.value,5);
+ assert.equal(fields.find(field=>field.key==='conflicts')?.value,1);
+ assert.equal(fields.find(field=>field.key==='holdReason')?.value,'recovery_worker_probe_unverified');
+ assert.equal(fields.find(field=>field.key==='holdCauseName')?.value,'TimeoutError');
+ assert.equal(fields.find(field=>field.key==='holdCauseCode')?.value,504);
+ assert.ok(String(fields.find(field=>field.key==='holdCauseMessage')?.value).length<=160);
+ assert.equal(fields.find(field=>field.key==='holdCauseMessage')?.sensitivity,'untrusted');
+ assert.match(String(fields.find(field=>field.key==='entryPermission')?.value),/Nie wynika/);
+ const batch=output.sections.find(section=>section.id==='live-alert-recovery:batch-1')!.fields;
+ assert.equal(batch.find(field=>field.key==='attempts')?.value,3);
+ assert.equal(batch.find(field=>field.key==='holdReason')?.sensitivity,'untrusted');
+ assert.doesNotMatch(JSON.stringify(output),/DU1234567|token=secret/);
+});
 test('normal reports only GET fixed authenticated local origin and never follow redirects',async()=>{
  for(const url of ['https://evil.test:3103','http://127.0.0.1:3103@evil.test/','http://localhost:80','http://localhost:3103/x','http://localhost:3103?x=y']) assert.throws(()=>operatorOrigin(url));
  let method:string|undefined,path='',auth='';

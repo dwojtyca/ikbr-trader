@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
 import { seedTwoSourceResearchStore } from './research.fixture.js';
 import { researchHash } from './validation.js';
+import { ResearchStore } from './store.js';
 import { canonicalJson } from '../trading-configuration/identity.js';
 import { marketauxCallIdentity } from './marketaux.js';
 const { Pool } = createRequire(new URL('../../../../apps/llm-agent/package.json', import.meta.url))('pg');
@@ -127,7 +128,12 @@ test('claim waits for concurrent provider cooldown transaction and observes its 
    return result;
   }};
  }};
- const f=await seedTwoSourceResearchStore(wrapped,{publishNews:false,publishWsh:false}),other=await seedTwoSourceResearchStore(pool,{instrumentId:'xyz_nyse',publishNews:false,publishWsh:false});
+ const f=await seedTwoSourceResearchStore(wrapped,{publishNews:false,publishWsh:false});
+ const otherPolicy=f.manifest.instruments.find(policy=>policy.instrumentId==='xyz_nyse');assert.ok(otherPolicy);
+ const otherSource=otherPolicy.sources.find(source=>source.adapter==='marketaux-news');assert.ok(otherSource);
+ const other={store:new ResearchStore(pool),identity:{...f.identity,instrumentId:otherPolicy.instrumentId,sourceId:otherSource.id}};
+ assert.notEqual(other.identity.instrumentId,f.identity.instrumentId);assert.notEqual(otherPolicy.issuerId,f.policy.issuerId);
+ assert.equal(other.identity.configHash,f.identity.configHash);assert.equal(other.identity.manifestHash,f.identity.manifestHash);
  const failure=await failedNews(f,429);armed=true;const finishing=failure.finish();await written;
  let settled=false;const claiming=other.store.claimMarketauxAttempt(other.identity,'regular').finally(()=>{settled=true;});
  try {

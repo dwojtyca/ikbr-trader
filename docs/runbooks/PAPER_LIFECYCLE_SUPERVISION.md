@@ -128,7 +128,7 @@ Recovery within those 5s can finish an entirely unattempted notification as
 acknowledgement. Fault episodes and their timestamps remain in supervision history.
 Recovery after the deadline, any delivery attempt, or uncertain proof leaves the
 existing delivery path intact. Repeated qualified transients remain individually
-auditable; there is no periodic Telegram summary. An active fault still blocks
+auditable; there is no periodic summary of these unattempted transients. An active fault still blocks
 admission even when its notification has not become due.
 
 The notification decision checks live connection identity and proof expiry just
@@ -138,6 +138,41 @@ database commit cannot be atomic. A process crash or uncertain commit acknowledg
 can prevent this direct follow-up, so existing startup, observer, freshness and
 transport checks continue to deny unsafe admission during recovery. Do not retry an
 uncertain transaction blindly or treat notification coalescing as trading permission.
+
+### Recovery of exhausted historical notifications
+
+The resolved-alert recovery implementation adds a separate summary for exhausted,
+resolved account-wide `BROKER_STATE_STALE` and `SUPERVISOR_FAILURE` notifications.
+It requires a fresh complete flat checkpoint, current accounting ownership and
+capture, a healthy observer, a confirmed current-process transport probe, and no
+active faults or reconciliation holds. It cannot cover proposal-scoped faults,
+active incidents, other fault codes or unknown financial outcomes.
+
+Each immutable batch contains at most 50 exact historical notifications. Their
+original faults, outbox records and attempts remain unchanged, including UNKNOWN
+deliveries. A batch has at most three charged send attempts, with 5s/15s delays;
+restart does not reset that budget. Exhaustion retains the hold. Do not repair it
+by deleting records, resetting counters or marking historical messages delivered.
+
+A provider acknowledgement first records `ACKNOWLEDGED_PENDING_VALIDATION`.
+Fresh evidence and unchanged membership must then validate before the disposition
+becomes `COVERED`. Stale evidence delays this step without sending the acknowledged
+summary again. A changed bot or numeric recipient holds an unfinished batch;
+restoring its original destination permits revalidation. Token rotation for the
+same bot and recipient preserves identity. An already validated disposition is
+permanent evidence of that historical notification obligation; later destination
+rotation does not erase it. It is never reusable evidence of broker readiness.
+
+The supervision endpoint and terminal status distinguish pending, unknown,
+exhausted, acknowledged and covered recovery members, evidence conflicts, batch IDs, hold reasons and
+retry times. Provider acknowledgement proves neither human receipt nor permission
+to trade. Recovery never clears durable entry pause, enables master writes or
+bypasses current accounting, reconciliation, research, AI or risk checks.
+
+Implementation and isolated test results are tracked in the
+[recovery report](../implementation/phase3/RESOLVED_ALERT_RECOVERY_REPORT.md).
+Do not infer that the running service has this change from the presence of these
+instructions; rollout requires the reviewed image and separate runtime evidence.
 
 Structured broker-phase diagnostics distinguish session and ordinary snapshot
 reads, accounting readiness, clock wait, replay and persistence. Original error
@@ -153,6 +188,10 @@ restart rebuilds work from DB plus IBKR, never from cached healthy status.
 ## Rollback
 
 Keep ownership, attempts, original policy, close markers and fault/delivery history.
+Migration 47 adds recovery batches, immutable membership, attempts and dispositions.
+Keep these records on rollback. Older code conservatively continues to see the
+original delivery debt; do not rewrite originals to make an older image pass its
+gate. Preserve the durable pause and use a compatible reviewed fix.
 Do not deploy an old writer that ignores the durable pause or new lifecycle state.
 Migration 32 adds notification checkpoint/policy fields and `COALESCED`. Preserve
 these rows and delivery attempts. Rolling back the image to code that does not

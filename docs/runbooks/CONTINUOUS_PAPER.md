@@ -118,6 +118,17 @@ pozostają dostępne dla nadzoru i automatycznych wyjść; sprawdź stan pozycji
 ich ręcznym wyłączeniem. Profil lokalny i dowód wydania są prywatne, ignorowane
 przez Git i pomijane w kontekście obrazu Docker.
 
+Poprawka [odzyskiwania historycznych alertów](../implementation/phase3/RESOLVED_ALERT_RECOVERY_REPORT.md)
+po wdrożeniu zgodnego obrazu może usunąć dług powiadomień po rozwiązanych,
+wyczerpanych incydentach `BROKER_STATE_STALE` i `SUPERVISOR_FAILURE`.
+Wysyła ograniczone podsumowanie, zachowuje oryginalną historię i dopiero po
+potwierdzeniu dostawcy oraz ponownej walidacji świeżych danych uznaje obowiązek
+powiadomienia za spełniony. Status odróżnia oczekiwanie, nieznany wynik,
+wyczerpanie prób, potwierdzenie, ważne pokrycie i konflikty dowodów.
+Nie usuwa pauzy właściciela ani innych blokad wejść; `pnpm stop` pozostaje
+skuteczne także po odzyskaniu powiadomień. Limity i zasady postępowania opisuje
+[runbook nadzoru](PAPER_LIFECYCLE_SUPERVISION.md#recovery-of-exhausted-historical-notifications).
+
 Poprawka [jawnego ponowienia przy starcie](../implementation/phase3/EXPLICIT_START_SOURCE_REVALIDATION_REPORT.md)
 po wdrożeniu zgodnego obrazu rozdziela start od godzinnego harmonogramu.
 Każde jawne `pnpm start` zgłasza jedną próbę pobrania potrzebnych danych z każdego

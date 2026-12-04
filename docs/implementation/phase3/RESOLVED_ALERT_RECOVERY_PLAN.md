@@ -5,6 +5,47 @@ Baseline: `398533cdd85d2660602de3307681f40221f851ac`.
 Owner request: plan the correction; implementation and deployment are not part
 of this documentation task.
 
+## Implementation authorization and verification hold — 2026-12-03
+
+The owner subsequently authorized implementation on baseline
+`aa57f39a270cda00bf35bc77075e5a7a45312d06`, explicitly forbidding commits until we
+have verified that the change works and solves the reported problem. For this
+implementation, leave all changes uncommitted and unpushed for shared review;
+this overrides the publication steps below. No automatic release/deployment or
+entry resume is inferred from this implementation request. Exact-commit remote
+CI cannot be performed without a commit and therefore remains deferred, not
+reported as passed. All local checks and independent hostile review still apply.
+
+Acceptance must include a production-wired isolated reproduction of the observed
+22-alert debt, showing the original blocking predicate before recovery, a valid
+summary acknowledgement and disposition, then disappearance of only that debt.
+Compare original audit records before/after, test current pause/financial holds,
+restart and exhausted/unknown summary outcomes, and expose the same result through
+operator diagnostics. Use real PostgreSQL and the real checkpoint/store/worker;
+provider and broker IO remain fixtures in implementation tests. Report clearly
+whether actual operational recovery has or has not been demonstrated. A passing
+mocked eligibility helper alone is insufficient problem-resolution evidence.
+
+## Validation-only fixture amendment
+
+Full integration exposed a nondeterministic pre-existing setup in
+`packages/shared/src/instrument-research/source-demand-migration.pg.test.ts`:
+the concurrent provider-cooldown test seeds two time-derived manifests with the
+same process identities. Crossing a database-clock second between seeds changes
+the manifest hash and correctly triggers `RESEARCH_PROCESS_IDENTITY_CHANGED`
+before the concurrency assertion. The test intends two issuers under one manifest.
+
+Bounded correction: keep one seeded manifest and use a separate production
+ResearchStore on the same isolated pool for the second issuer's identity. Retain
+all cooldown lock, charged-attempt and committed-deadline assertions; explicitly
+assert shared manifest identity and distinct issuer. No production research code,
+clock/identity guard or unrelated dirty fixture may change. Validate the targeted
+test and full integration suite. Independently review this amendment before edit,
+then include the one-file change in the final implementation review.
+
+Also update exact migration-list expectations to include additive migration 47;
+preserve the existing exact equality and historical audit checks.
+
 ## Problem and evidence
 
 The December 3 read-only diagnostic found 22 exhausted fault notifications:

@@ -1,5 +1,6 @@
 import type { NotificationEligibility, NotificationProof } from "./notification-checkpoint.js";
-import { performance } from "node:perf_hooks";
+import { boundedAlertTransaction } from "./alert-recovery-transaction.js";
+import { recoveryCoverageSql, readAlertRecoveryStatus, telegramRecoveryDestination, type AlertRecoveryStatus, type RecoveryDestination, type ResolvedAlertRecovery } from "./alert-recovery.js";
 import { randomUUID } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
 import type { LifecycleFaultCode, LifecycleFaultInput, LifecycleFaultSink } from "./fault-contract.js";
@@ -8,11 +9,13 @@ export type LifecycleDeliveryStatus = "PENDING" | "SENDING" | "DELIVERED" | "FAI
 
 export interface LifecycleTransport {
   readonly enabled: boolean;
+  readonly recoveryDestination?: RecoveryDestination | null;
   send(text: string): Promise<{ status: "DELIVERED"; messageId: string } | { status: "FAILED" | "UNKNOWN"; errorCode: string }>;
 }
 
 export interface LifecycleAlertStatus {
   accountId: string;
+  recovery?: AlertRecoveryStatus;
   faults: Array<{ id: number; proposalId: number | null; code: LifecycleFaultCode; evidence: Record<string, unknown>; firstObservedAt: Date; lastObservedAt: Date; occurrences: number; active: boolean; resolvedAt: Date | null; delivery: LifecycleDeliveryStatus; attempts: number; providerMessageId: string | null; notificationPolicy: string | null; notificationDeadline: Date | null; checkpointRunId: number | null; coalescedAt: Date | null }>;
   probes: Array<{ processId: string; heartbeatAt: Date | null; heartbeatFresh: boolean; transportEnabled: boolean; delivery: LifecycleDeliveryStatus; attempts: number; deliveredAt: Date | null }>;
   deliveryAttempts: Array<{ outboxId: number; faultId: number | null; probeProcessId: string | null; attemptNumber: number; status: "SENDING" | "DELIVERED" | "FAILED" | "UNKNOWN"; startedAt: Date; endedAt: Date | null; providerMessageId: string | null; errorCode: string | null }>;
@@ -55,56 +58,7 @@ async function transaction<T>(pool: Pool, work: (db: PoolClient) => Promise<T>, 
   }
 }
 
-// Clock notifications must leave the shared pool and account locks available for exits.
-async function clockAlertTransaction<T>(pool: Pool, work: (db: PoolClient) => Promise<T>, beforeCommit?: () => void): Promise<T> {
-  const deadline = performance.now() + 1750;
-  if (pool.idleCount === 0 && pool.totalCount >= (pool.options.max ?? 10)) throw new Error("ACCOUNTING_CLOCK_RECOVERY_ALERT_BUSY");
-  let client: PoolClient | undefined, expired = false, released = false, committing = false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const dispose = (destroy: boolean) => { if (client && !released) { released = true; client.release(destroy); } };
-  const check = () => {
-    const remaining = Math.floor(deadline - performance.now());
-    if (expired || released || remaining <= 0) throw new Error("ACCOUNTING_CLOCK_RECOVERY_ALERT_TIMEOUT");
-    return remaining;
-  };
-  const operation = async () => {
-    client = await pool.connect();
-    if (expired || performance.now() >= deadline) { dispose(true); throw new Error("ACCOUNTING_CLOCK_RECOVERY_ALERT_TIMEOUT"); }
-    const query = client.query.bind(client);
-    const bounded = new Proxy(client, { get(target, key) {
-      if (key !== 'query') return Reflect.get(target, key);
-      return async (text: string, values?: unknown[]) => {
-        let remaining = check();
-        // Server cancellation bounds SQL work, not merely its response wait.
-        if (text !== 'BEGIN') {
-          const configure = { text: "SELECT set_config('statement_timeout',$1,true)", values: [String(Math.max(1, remaining - 25))], query_timeout: remaining };
-          await query(configure); remaining = check();
-        }
-        const config = { text, values, query_timeout: remaining };
-        const result = await query(config); check(); return result;
-      };
-    } });
-    await bounded.query('BEGIN');
-    await bounded.query("SET LOCAL lock_timeout='100ms'; SET LOCAL idle_in_transaction_session_timeout='1750ms'");
-    const result = await work(bounded);
-    // Execute deferred work while statement cancellation can still roll back the transaction.
-    await bounded.query('SET CONSTRAINTS ALL IMMEDIATE');
-    check(); beforeCommit?.(); check(); committing = true;
-    await bounded.query('COMMIT'); check(); dispose(false); return result;
-  };
-  try {
-    return await Promise.race([operation(), new Promise<never>((_, reject) => {
-      timer = setTimeout(() => {
-        expired = true; dispose(true); reject(new Error("ACCOUNTING_CLOCK_RECOVERY_ALERT_TIMEOUT"));
-      }, 1750);
-    })]);
-  } catch (error) {
-    // Destroying the session rolls back unfinished work. A lost COMMIT response remains unknown.
-    expired = true; dispose(true);
-    if (committing && error instanceof Error) Object.assign(error, { commitUnknown: true });
-    throw error;
-  } finally { clearTimeout(timer); }
-}
+const clockAlertTransaction = boundedAlertTransaction;
 
 export class LifecycleAlertStore implements LifecycleFaultSink {
   constructor(private readonly pool: Pool, private readonly notification?: NotificationEligibility) {}
@@ -129,9 +83,15 @@ export class LifecycleAlertStore implements LifecycleFaultSink {
     catch { await db.query('ROLLBACK TO SAVEPOINT notification_proof'); await db.query('RELEASE SAVEPOINT notification_proof'); return null; }
   }
 
+  async recordRecoveryDrift(accountId: string): Promise<void> {
+    await this.recordFault({ accountId, proposalId: null, code: "BROKER_STATE_STALE", evidence: { reason: "notification_identity_changed" } });
+  }
+
   async recordFault(input: LifecycleFaultInput): Promise<void> {
     let committedProof:NotificationProof|null=null;
-    const transact = input.code === "ACCOUNTING_CLOCK_RECOVERY_REQUIRED" ? clockAlertTransaction : transaction;
+    const transact = input.code === "ACCOUNTING_CLOCK_RECOVERY_REQUIRED" ? clockAlertTransaction :
+      input.code === "BROKER_STATE_STALE" && input.evidence.reason === "notification_identity_changed"
+        ? <T>(pool: Pool, work: (db: PoolClient) => Promise<T>, beforeCommit?: () => void) => boundedAlertTransaction(pool, work, beforeCommit, "ALERT_RECOVERY") : transaction;
     try { await transact(this.pool, async (db) => {
       await db.query("SELECT pg_advisory_xact_lock(hashtext($1)::bigint)", [`snap:${input.accountId}`]);
       let proof = input.notification === 'FLAT_WATCHDOG_V1' && input.proposalId === null && input.code === 'BROKER_STATE_STALE'
@@ -265,6 +225,7 @@ export class LifecycleAlertStore implements LifecycleFaultSink {
     ]);
     return {
       accountId,
+      recovery: await readAlertRecoveryStatus(this.pool, accountId),
       faults: faults.rows.map((r) => ({ id: Number(r.id), proposalId: r.original_proposal_id === null ? null : Number(r.original_proposal_id), code: r.code, evidence: r.evidence, firstObservedAt: r.first_observed_at, lastObservedAt: r.last_observed_at, occurrences: r.occurrences, active: r.active, resolvedAt: r.resolved_at, delivery: r.status ?? "PENDING", attempts: r.attempts ?? 0, providerMessageId: r.provider_message_id, notificationPolicy:r.notification_policy, notificationDeadline:r.notification_deadline, checkpointRunId:r.checkpoint_run_id===null?null:Number(r.checkpoint_run_id), coalescedAt:r.coalesced_at })),
       probes: probes.rows.map((r) => ({ processId: r.process_id, heartbeatAt: r.heartbeat_at, heartbeatFresh: r.heartbeat_fresh, transportEnabled: r.transport_enabled ?? false, delivery: r.status, attempts: r.attempts, deliveredAt: r.delivered_at })),
       deliveryAttempts: attempts.rows.map((r) => ({ outboxId: Number(r.outbox_id), faultId: r.fault_id === null ? null : Number(r.fault_id), probeProcessId: r.probe_process_id, attemptNumber: r.attempt_number, status: r.status, startedAt: r.started_at, endedAt: r.ended_at, providerMessageId: r.provider_message_id, errorCode: r.error_code })),
@@ -279,7 +240,7 @@ export class LifecycleAlertStore implements LifecycleFaultSink {
         COALESCE((SELECT transport_enabled FROM lifecycle_alert_workers WHERE account_id=$1 AND process_id=$2),FALSE) AS transport_enabled,
         (SELECT status FROM lifecycle_alert_outbox WHERE account_id=$1 AND probe_process_id=$2) AS probe_status,
         (SELECT count(*)::text FROM lifecycle_faults WHERE account_id=$1 AND active) AS active_faults,
-        (SELECT count(*)::text FROM lifecycle_alert_outbox o JOIN lifecycle_faults f ON f.id=o.fault_id WHERE f.account_id=$1 AND o.status<>'DELIVERED' AND NOT(o.status='COALESCED' AND NOT f.active AND o.notification_policy='FLAT_WATCHDOG_V1' AND o.attempts=0)) AS pending_deliveries`,
+        (SELECT count(*)::text FROM lifecycle_alert_outbox o JOIN lifecycle_faults f ON f.id=o.fault_id WHERE f.account_id=$1 AND o.status<>'DELIVERED' AND NOT(o.status='COALESCED' AND NOT f.active AND o.notification_policy='FLAT_WATCHDOG_V1' AND o.attempts=0) AND NOT (${recoveryCoverageSql('o','f')})) AS pending_deliveries`,
       [accountId, processId],
     );
     const row = result.rows[0];
@@ -374,7 +335,7 @@ export class LifecycleAlertStore implements LifecycleFaultSink {
 export class LifecycleAlertWorker {
   private timer: ReturnType<typeof setInterval> | null = null;
   private running: Promise<void> | null = null;
-  constructor(private readonly store: LifecycleAlertStore, private readonly transport: LifecycleTransport, private readonly deps: { accountIds: readonly string[]; processId: string; tickMs?: number }) {}
+  constructor(private readonly store: LifecycleAlertStore, private readonly transport: LifecycleTransport, private readonly deps: { accountIds: readonly string[]; processId: string; tickMs?: number; recovery?: ResolvedAlertRecovery }) {}
 
   async start(): Promise<void> {
     if (this.timer) return;
@@ -400,7 +361,7 @@ export class LifecycleAlertWorker {
     for (const accountId of this.deps.accountIds) await this.store.heartbeatWorker(accountId, this.deps.processId, this.transport.enabled);
     if (!this.transport.enabled) { await this.store.markDisabled(this.deps.accountIds); return; }
     const claimed = await this.store.claimNext(this.deps.accountIds, this.deps.processId);
-    if (!claimed) return;
+    if (!claimed) { await this.deps.recovery?.runTurn(this.deps.accountIds, this.transport); return; }
     const text = claimed.fault_id
       ? `🚨 Lifecycle fault LF-${claimed.fault_id} account ${claimed.account_id}: ${claimed.code ?? "UNKNOWN"}`
       : `Lifecycle transport check account ${claimed.account_id} process ${claimed.probe_process_id}`;
@@ -417,6 +378,7 @@ export function createTelegramLifecycleTransport(config: { botToken?: string; ch
   const fetchImpl = config.fetch ?? globalThis.fetch;
   return {
     enabled: Boolean(token && chatId),
+    recoveryDestination: telegramRecoveryDestination(token, chatId),
     async send(message) {
       if (!token || !chatId) return { status: "FAILED", errorCode: "transport_disabled" };
       const controller = new AbortController();

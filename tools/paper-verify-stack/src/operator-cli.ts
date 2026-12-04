@@ -62,6 +62,11 @@ export function appendLiveSupervision(report:DiagnosticReport,raw:unknown):Diagn
     (clock.nextAttemptAt===null||typeof clock.nextAttemptAt==='string')&&(clock.firstErrorAt===null||typeof clock.firstErrorAt==='string')&&
     (clock.lastError===null||typeof clock.lastError==='string')&&(clock.receiptId===null||typeof clock.receiptId==='string')&&(clock.captureId===null||typeof clock.captureId==='string')&&typeof clock.entryBlocked==='boolean';
   const cause=safeClock?object(clock?.originalCause):null, rejected=safeClock?object(clock?.rejectedClock):null;
+  const alertRecovery=object(object(value?.alerts)?.recovery);
+  const alertRecoveryCause=object(value?.alertRecoveryHoldCause);
+  const count=(input:unknown):number|null=>typeof input==='number'&&Number.isSafeInteger(input)&&input>=0?input:null;
+  const recoveryCounts=alertRecovery&&['pending','unknown','exhausted','acknowledged','covered','conflicts'].every(key=>count(alertRecovery[key])!==null);
+  const recoveryBatches=recoveryCounts&&Array.isArray(alertRecovery.batches)?alertRecovery.batches.slice(0,50):[];
   const phaseLabels:Record<typeof states[number],string>={IDLE:'bez aktywnego holda',WAITING:'oczekuje na próbę',RECOVERING:'odzyskiwanie w toku',VERIFYING:'oczekuje na weryfikację capture',RECOVERED:'odzyskano rozliczenia; gotowość niepotwierdzona',BACKOFF:'oczekuje po błędzie',OPERATOR_REQUIRED:'wymaga operatora',OUTCOME_UNKNOWN:'wynik nieznany'};
   report.sections.push({id:'live-supervision',title:'Bieżący nadzór PP5',instrumentId:null,fields:[
     {key:'healthy',label:'Zdrowie obserwatora',value:typeof observer?.healthy==='boolean'?observer.healthy:null},
@@ -88,6 +93,36 @@ export function appendLiveSupervision(report:DiagnosticReport,raw:unknown):Diagn
     {key:'clockRecoveryEntryBlocked',label:'Blokada wejść przez recovery',value:safeClock&&typeof clock?.entryBlocked==='boolean'?clock.entryBlocked:null},
   ]});
   report.coverage.push({source:'live_supervision',status:observer?'PARTIAL':'UNAVAILABLE',observedAt:report.generatedAt,earliestAvailableAt:null,reasons:['CURRENT_PROCESS_OBSERVATION_NOT_BROKER_PROOF']});
+  report.sections.push({id:'live-alert-recovery',title:'Odzyskiwanie powiadomień o rozwiązanych awariach',instrumentId:null,fields:[
+    {key:'pending',label:'Incydenty oczekujące na podsumowanie',value:recoveryCounts?count(alertRecovery!.pending):null},
+    {key:'unknown',label:'Incydenty z niepewnym dostarczeniem podsumowania',value:recoveryCounts?count(alertRecovery!.unknown):null},
+    {key:'exhausted',label:'Incydenty po wyczerpaniu prób podsumowania',value:recoveryCounts?count(alertRecovery!.exhausted):null},
+    {key:'acknowledged',label:'Incydenty z potwierdzonym podsumowaniem, oczekujące na walidację',value:recoveryCounts?count(alertRecovery!.acknowledged):null},
+    {key:'covered',label:'Incydenty objęte zatwierdzonym podsumowaniem',value:recoveryCounts?count(alertRecovery!.covered):null},
+    {key:'conflicts',label:'Incydenty z konfliktem historycznych dowodów',value:recoveryCounts?count(alertRecovery!.conflicts):null},
+    {key:'holdReason',label:'Bieżący powód wstrzymania odzyskiwania',value:optionalText(value?.alertRecoveryHoldReason),sensitivity:'untrusted'},
+    {key:'holdCauseName',label:'Oryginalna nazwa przyczyny',value:optionalText(alertRecoveryCause?.name),sensitivity:'untrusted'},
+    {key:'holdCauseCode',label:'Oryginalny kod przyczyny',value:typeof alertRecoveryCause?.code==='number'&&Number.isFinite(alertRecoveryCause.code)?alertRecoveryCause.code:optionalText(alertRecoveryCause?.code),sensitivity:'untrusted'},
+    {key:'holdCauseMessage',label:'Oryginalny opis przyczyny',value:optionalText(alertRecoveryCause?.message),sensitivity:'untrusted'},
+    {key:'entryPermission',label:'Uprawnienie do wznowienia wejść',value:'Nie wynika z odzyskania powiadomień'},
+  ]});
+  for(const item of recoveryBatches) {
+    const batch=object(item);
+    if(!batch||typeof batch.batchId!=='string') continue;
+    report.sections.push({id:`live-alert-recovery:${bounded(batch.batchId,80)}`,title:'Partia odzyskiwania powiadomień',instrumentId:null,fields:[
+      {key:'batchId',label:'Identyfikator partii',value:bounded(batch.batchId,80),sensitivity:'identifier'},
+      {key:'status',label:'Stan partii',value:bounded(batch.status,80)},
+      {key:'memberCount',label:'Liczba incydentów',value:count(batch.memberCount)},
+      {key:'attempts',label:'Próby dostarczenia podsumowania',value:count(batch.attempts)},
+      {key:'holdReason',label:'Powód wstrzymania',value:optionalText(batch.holdReason),sensitivity:'untrusted'},
+      {key:'nextAttemptAt',label:'Najbliższa próba od',value:optionalText(batch.nextAttemptAt),sensitivity:'untrusted'},
+    ]});
+  }
+  if(recoveryCounts&&Array.isArray(alertRecovery!.batches)&&alertRecovery!.batches.length>=50) {
+    report.truncated=true;report.omissions.push('alert_recovery:STATUS_BATCH_LIMIT');
+  }
+  report.coverage.push({source:'live_alert_recovery',status:recoveryCounts?'PARTIAL':'UNAVAILABLE',observedAt:report.generatedAt,
+    earliestAvailableAt:null,reasons:[recoveryCounts?'CURRENT_PROCESS_OBSERVATION_NOT_BROKER_PROOF':'RECOVERY_STATUS_UNAVAILABLE']});
   return sanitizeDiagnosticReport(report);
 }
 export async function runOperatorCli(args:string[],env:NodeJS.ProcessEnv=process.env):Promise<void> {

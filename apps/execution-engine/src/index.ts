@@ -19,6 +19,8 @@ import { EntryControlStore, EntryControlError, registerEntryControlRoutes } from
 import { LifecycleObserverRepository, pinLifecycleEntryPolicy, assertLifecycleEntryDeadline } from "./lifecycle/observer-repository.js";
 import { LifecycleObserver } from "./lifecycle/observer.js";
 import { LifecycleAlertStore, LifecycleAlertWorker, createTelegramLifecycleTransport } from "./lifecycle/lifecycle-alerts.js";
+import { ResolvedAlertRecovery } from "./lifecycle/alert-recovery.js";
+import { validateAlertRecoveryRuntime } from "./lifecycle/alert-recovery-runtime.js";
 import type { CloseContext } from "./lifecycle/close-types.js";
 import { registerResearchOrderContextRoute, readContextReconciliation, type FreshAiRiskReader } from "./research-order-context.js";
 import { adoptPaperEntryBudget } from "./paper-entry-budget.js";
@@ -1796,9 +1798,23 @@ const lifecycleObserver = new LifecycleObserver(lifecycleStore, {
   onHealth: healthy => { lifecycleLocallyHealthy = healthy; },
   logCritical: reason => app.log.error({ reason }, "Lifecycle supervision requires attention"),
 });
+const resolvedAlertRecovery = new ResolvedAlertRecovery(pool, {
+  captureCause: startupCause,
+  processId: EXECUTION_PROCESS_OWNER_ID,
+  notification: notificationCheckpoint,
+  validateEvidence: (db, accountId, proof) => validateAlertRecoveryRuntime({
+    context: () => ({ accountId: lastActiveAccountId, configuredAccountId: loadedAccounting?.settings.accountId ?? null,
+      sessionId: EXECUTION_PROCESS_OWNER_ID, generation: tws.getConnectionGeneration(), connected: tws.isConnected(), healthy: lifecycleLocallyHealthy }),
+    assertAccountAllowed: () => assertActiveAccountAllowed(envGuardConfig(), lastActiveAccountId, { requireKnownAccount: true }),
+    accounting: () => accountingSource,
+    notification: notificationCheckpoint,
+    captureCause: startupCause,
+  }, db, accountId, proof),
+  onSourceDrift: accountId => lifecycleAlerts.recordRecoveryDrift(accountId),
+});
 const lifecycleAlertWorker = new LifecycleAlertWorker(lifecycleAlerts, createTelegramLifecycleTransport({
   botToken: config.ALERT_TELEGRAM_BOT_TOKEN, chatId: config.ALERT_TELEGRAM_CHAT_ID,
-}), { accountIds: config.allowedPaperAccounts, processId: EXECUTION_PROCESS_OWNER_ID });
+}), { accountIds: config.allowedPaperAccounts, processId: EXECUTION_PROCESS_OWNER_ID, recovery: resolvedAlertRecovery });
 registerEntryControlRoutes(app, {
   store: entryControls,
   context: entryControlContext,
@@ -1850,7 +1866,9 @@ app.get("/execution/lifecycle/supervision", async () => {
   assertActiveAccountAllowed(envGuardConfig(), lastActiveAccountId, { requireKnownAccount: true });
   const rows = await pool.query("SELECT * FROM lifecycle_supervision WHERE account_id=$1 ORDER BY original_proposal_id DESC LIMIT 100", [lastActiveAccountId]);
   return { observer: lifecycleObserver.status(), automationEnabled: config.EXECUTION_LIFECYCLE_AUTOMATION_ENABLED === "true",
-    tradingEnabled: config.tradingEnabled, accounting: accountingSource?.status() ?? null, positions: rows.rows, alerts: await lifecycleAlerts.readStatus(lastActiveAccountId!, EXECUTION_PROCESS_OWNER_ID) };
+    tradingEnabled: config.tradingEnabled, accounting: accountingSource?.status() ?? null, positions: rows.rows,
+    alertRecoveryHoldReason: resolvedAlertRecovery.holdReason(lastActiveAccountId!),
+    alertRecoveryHoldCause: resolvedAlertRecovery.holdCause(lastActiveAccountId!), alerts: await lifecycleAlerts.readStatus(lastActiveAccountId!, EXECUTION_PROCESS_OWNER_ID) };
 });
 const diagnosticPool = new Pool({ connectionString: config.POSTGRES_URL, max: 2, connectionTimeoutMillis: 2000, query_timeout: 3000, statement_timeout: 2500 });
 observePostgresPoolErrors(diagnosticPool, error => app.log.error({ cause: startupCause(error) }, "Diagnostic database connection unavailable"));

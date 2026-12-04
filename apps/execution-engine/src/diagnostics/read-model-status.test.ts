@@ -40,6 +40,30 @@ function deps(overrides: Partial<DiagnosticReadModelDeps> = {}): DiagnosticReadM
 }
 function value(result: DiagnosticReport, key: string) { return result.sections[0]?.fields.find(field => field.key === key)?.value; }
 
+test('stored recovery status is account scoped and distinct from entry pause', async () => {
+  const original = deps();
+  const recoveryReads: unknown[][] = [];
+  const pool = { query: async (sql: string, params: unknown[]) => {
+    if (sql.includes('FROM lifecycle_alert_recovery_batches')) {
+      recoveryReads.push(params);
+      return { rows: sql.includes('FROM lifecycle_alert_recovery_batches b') ? [{ id: 'batch-1', status: 'COVERED', member_count: 22,
+        attempts: 1, hold_reason: null, next_attempt_at: new Date(now) }] : [{ pending: 0, unknown: 0, exhausted: 0,
+        acknowledged: 0, covered: 21, conflicts: 1 }] };
+    }
+    return original.pool.query(sql,params);
+  } } as DiagnosticReadModelDeps['pool'];
+  const output = report();
+  await appendDiagnosticStatus(deps({pool}),query,output);
+  assert.deepEqual(recoveryReads,[['DU1234567'],['DU1234567']]);
+  const section=output.sections.find(item=>item.id==='alert-recovery')!;
+  assert.equal(section.fields.find(item=>item.key==='covered')?.value,21);
+  assert.equal(section.fields.find(item=>item.key==='conflicts')?.value,1);
+  assert.match(String(section.fields.find(item=>item.key==='entryPermission')?.value),/Nie wynika/);
+  assert.equal(value(output,'entryPaused'),true);
+  assert.equal(output.sections.find(item=>item.id==='alert-recovery:batch-1')?.fields.find(item=>item.key==='batchId')?.sensitivity,'identifier');
+  assert.ok(output.coverage.some(item=>item.source==='alert_recovery_totals'&&item.status==='COMPLETE'));
+});
+
 test('status uses stored source fields and leaves unsupported broker/accounting claims unknown', async () => {
   const output = report();
   await appendDiagnosticStatus(deps(), query, output);

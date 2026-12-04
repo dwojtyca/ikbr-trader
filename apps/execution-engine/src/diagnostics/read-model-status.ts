@@ -1,6 +1,7 @@
 import type { DiagnosticCoverage, DiagnosticField, DiagnosticQuery, DiagnosticReport, DiagnosticScalar } from '@ikbr/shared/diagnostics';
 import { evaluateResearchEligibility, isResearchProviderError, formatResearchProviderError, formatResearchSourceError, researchHash, validateResearchManifest, type ResearchSnapshot } from '@ikbr/shared/instrument-research';
 import { requireSessionSchedule, type SessionScheduleEvidence } from '@ikbr/shared';
+import { alertRecoveryTotalsSql, alertRecoveryBatchesSql } from '../lifecycle/alert-recovery.js';
 import type { DiagnosticReadModelDeps } from './read-model.js';
 
 type Row = Record<string, unknown>;
@@ -49,6 +50,39 @@ export async function appendDiagnosticStatus(deps: DiagnosticReadModelDeps, quer
       return [];
     }
   };
+  const [recoveryTotals, recoveryBatches] = await Promise.all([
+    read('alert_recovery_totals', alertRecoveryTotalsSql, [accountId]),
+    read('alert_recovery_batches', alertRecoveryBatchesSql, [accountId]),
+  ]);
+  const recoveryComplete = completedSources.has('alert_recovery_totals') && completedSources.has('alert_recovery_batches');
+  const recoveryCount = (value: unknown): number | null => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
+  const total = recoveryComplete ? recoveryTotals[0] : null;
+  report.sections.push({ id: 'alert-recovery', title: 'Odzyskiwanie powiadomień o rozwiązanych awariach', instrumentId: null, fields: [
+    field('pending', 'Incydenty oczekujące na podsumowanie', recoveryCount(total?.pending)),
+    field('unknown', 'Incydenty z niepewnym dostarczeniem podsumowania', recoveryCount(total?.unknown)),
+    field('exhausted', 'Incydenty po wyczerpaniu prób podsumowania', recoveryCount(total?.exhausted)),
+    field('acknowledged', 'Incydenty z potwierdzonym podsumowaniem, oczekujące na walidację', recoveryCount(total?.acknowledged)),
+    field('covered', 'Incydenty objęte zatwierdzonym podsumowaniem', recoveryCount(total?.covered)),
+    field('conflicts', 'Incydenty z konfliktem historycznych dowodów', recoveryCount(total?.conflicts)),
+    field('entryPermission', 'Uprawnienie do wznowienia wejść', 'Nie wynika z odzyskania powiadomień'),
+  ] });
+  if (recoveryComplete) for (const batch of recoveryBatches) {
+    const batchId = string(batch.id);
+    if (!batchId) continue;
+    report.sections.push({ id: `alert-recovery:${batchId}`, title: 'Partia odzyskiwania powiadomień', instrumentId: null, fields: [
+      field('batchId', 'Identyfikator partii', batchId, 'identifier'),
+      field('status', 'Stan partii', string(batch.status)),
+      field('memberCount', 'Liczba incydentów', recoveryCount(batch.member_count)),
+      field('attempts', 'Próby dostarczenia podsumowania', recoveryCount(batch.attempts)),
+      field('holdReason', 'Powód wstrzymania', string(batch.hold_reason), 'untrusted'),
+      field('nextAttemptAt', 'Najbliższa próba od', iso(batch.next_attempt_at)),
+    ] });
+  }
+  if (recoveryBatches.length === 50) {
+    report.truncated = true; report.omissions.push('alert_recovery:STATUS_BATCH_LIMIT');
+    const source = report.coverage.find(item => item.source === 'alert_recovery_batches');
+    if (source) { source.status = 'PARTIAL'; source.reasons = ['STATUS_BATCH_LIMIT']; }
+  }
   let watchlist: Row[] = [];
   if (deps.readWatchlist) {
     try {
@@ -324,7 +358,7 @@ export async function appendDiagnosticStatus(deps: DiagnosticReadModelDeps, quer
       instrumentId: string(row.instrument_id), fields: lifecycleFields });
   }
   if (deps.currentAccountId() !== accountId || deps.currentSessionId() !== sessionId) {
-    report.sections = report.sections.filter(section => !section.id.startsWith('instrument:') && !section.id.startsWith('lifecycle:'));
+    report.sections = report.sections.filter(section => !section.id.startsWith('instrument:') && !section.id.startsWith('lifecycle:') && !section.id.startsWith('alert-recovery'));
     report.coverage.push(coverage('account', 'UNAVAILABLE', 'ACCOUNT_CONTEXT_CHANGED'));
     report.omissions.push('ACCOUNT_CONTEXT_CHANGED');
   }
